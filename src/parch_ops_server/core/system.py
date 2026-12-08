@@ -132,7 +132,11 @@ def collect_system_info(
         if _is_mounted(path):
             disks.append(_disk_info(path))
 
-    warnings = [warning for disk in disks for warning in disk.get("warnings", [])]
+    warnings: list[str] = []
+    for disk in disks:
+        disk_warnings = disk.get("warnings")
+        if isinstance(disk_warnings, list):
+            warnings.extend(str(warning) for warning in disk_warnings)
     if total and (available / total) < 0.10:
         warnings.append("Available memory is below 10%.")
 
@@ -211,13 +215,26 @@ def parse_failed_units_json(text: str) -> list[dict[str, object]]:
 
 
 def parse_failed_units_plain(text: str) -> list[dict[str, object]]:
-    units = []
+    units: list[dict[str, object]] = []
     for line in text.splitlines():
         line = line.strip()
         if not line or line.startswith(("UNIT", "0 loaded")):
             continue
         parts = line.split(None, 4)
-        if len(parts) >= 2 and parts[0].endswith((".service", ".socket", ".mount", ".timer", ".target", ".path", ".slice", ".scope", ".device", ".swap", ".automount")):
+        unit_suffixes = (
+            ".service",
+            ".socket",
+            ".mount",
+            ".timer",
+            ".target",
+            ".path",
+            ".slice",
+            ".scope",
+            ".device",
+            ".swap",
+            ".automount",
+        )
+        if len(parts) >= 2 and parts[0].endswith(unit_suffixes):
             units.append(
                 {
                     "unit": parts[0],
@@ -257,6 +274,8 @@ async def get_failed_services() -> dict[str, object]:
 def _decode_journal_timestamp(value: object) -> str | None:
     if value is None:
         return None
+    if not isinstance(value, (str, int, float)):
+        return str(value)
     try:
         micros = int(value)
     except (TypeError, ValueError):
@@ -327,8 +346,11 @@ async def diagnose_system(*, boot_error_lines: int = 25) -> dict[str, object]:
     failed = await get_failed_services()
     errors = await get_boot_errors(boot_error_lines)
 
-    warnings = list(info.get("warnings", []))
-    if info.get("pacman_lock", {}).get("locked"):
+    raw_warnings = info.get("warnings")
+    warnings = [str(item) for item in raw_warnings] if isinstance(raw_warnings, list) else []
+    raw_lock = info.get("pacman_lock")
+    lock_locked = isinstance(raw_lock, dict) and bool(raw_lock.get("locked"))
+    if lock_locked:
         warnings.append("The pacman database is locked; another package operation may be running.")
     if failed.get("ok") and failed.get("count"):
         warnings.append(f"{failed['count']} systemd unit(s) have failed.")
@@ -362,10 +384,13 @@ def _next_steps(
         steps.append("Inspect failed units with: systemctl status <unit> and journalctl -u <unit> -b")
     if errors.get("count"):
         steps.append("Review the error-level journal entries for the failing component.")
-    if info.get("pacman_lock", {}).get("locked"):
+    raw_lock = info.get("pacman_lock")
+    if isinstance(raw_lock, dict) and raw_lock.get("locked"):
         steps.append("Do not start another pacman operation until the database lock is released.")
-    for warning in info.get("warnings", []):
-        steps.append(f"Address disk/memory warning: {warning}")
+    raw_warnings = info.get("warnings")
+    if isinstance(raw_warnings, list):
+        for warning in raw_warnings:
+            steps.append(f"Address disk/memory warning: {warning}")
     if not steps:
         steps.append("No immediate action required based on the collected diagnostics.")
     return steps

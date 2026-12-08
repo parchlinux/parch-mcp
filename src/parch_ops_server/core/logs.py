@@ -17,18 +17,19 @@ from pathlib import Path
 PACMAN_LOG = Path("/var/log/pacman.log")
 DEFAULT_TAIL_BYTES = 4 * 1024 * 1024
 
-_LINE_RE = re.compile(
-    r"^\[(?P<timestamp>[^\]]+)\]\s+\[(?P<source>[A-Za-z]+)\]\s+(?P<message>.*)$"
-)
+_LINE_RE = re.compile(r"^\[(?P<timestamp>[^\]]+)\]\s+\[(?P<source>[A-Za-z]+)\]\s+(?P<message>.*)$")
 _PKG_RE = re.compile(r"^(?P<package>\S+)\s+\((?P<version>[^)]+)\)\s*$")
-_UPGRADE_RE = re.compile(
-    r"^(?P<package>\S+)\s+\((?P<from>\S+)\s+->\s+(?P<to>\S+)\)\s*$"
-)
+_UPGRADE_RE = re.compile(r"^(?P<package>\S+)\s+\((?P<from>\S+)\s+->\s+(?P<to>\S+)\)\s*$")
 _HOOK_RE = re.compile(r"^running\s+'(?P<hook>[^']+)'(?P<rest>.*)$")
 
 PACKAGE_ACTIONS = frozenset({"installed", "upgraded", "removed", "reinstalled", "downgraded"})
 SYNC_ACTIONS = frozenset(
-    {"synchronizing package lists", "starting full system upgrade", "transaction started", "transaction completed"}
+    {
+        "synchronizing package lists",
+        "starting full system upgrade",
+        "transaction started",
+        "transaction completed",
+    }
 )
 FILTERS = frozenset({"all", "package", "failures", "sync"})
 
@@ -50,8 +51,7 @@ class LogEntry:
     def is_failure(self) -> bool:
         lowered = self.message.lower()
         return self.severity == "error" or any(
-            marker in lowered
-            for marker in ("failed", "failure", "could not", "unable to", "error:")
+            marker in lowered for marker in ("failed", "failure", "could not", "unable to", "error:")
         )
 
     def as_dict(self) -> dict[str, object]:
@@ -227,5 +227,7 @@ def query_log(
     }
 
 
-def parse_log_file(path: str | Path = PACMAN_LOG, *, mode: str = "all", limit: int = 100) -> dict[str, object]:
+def parse_log_file(
+    path: str | Path = PACMAN_LOG, *, mode: str = "all", limit: int = 100
+) -> dict[str, object]:
     return query_log(mode=mode, limit=limit, path=path)

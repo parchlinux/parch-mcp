@@ -164,7 +164,17 @@ def test_system_parsers() -> None:
     assert system.human_bytes(2048) == "2.0 KiB"
 
     units = system.parse_failed_units_json(
-        json.dumps([{"unit": "nginx.service", "load": "loaded", "active": "failed", "sub": "failed", "description": "Nginx"}])
+        json.dumps(
+            [
+                {
+                    "unit": "nginx.service",
+                    "load": "loaded",
+                    "active": "failed",
+                    "sub": "failed",
+                    "description": "Nginx",
+                }
+            ]
+        )
     )
     assert units[0]["unit"] == "nginx.service"
 
@@ -176,7 +186,11 @@ def test_system_parsers() -> None:
 
 
 async def test_diagnose_system_guards_non_arch(monkeypatch) -> None:
-    monkeypatch.setattr(system, "host_guard", lambda tool: {"ok": False, "error": "unsupported_host", "tool": tool})
+    monkeypatch.setattr(
+        system,
+        "host_guard",
+        lambda tool: {"ok": False, "error": "unsupported_host", "tool": tool},
+    )
     result = await system.diagnose_system()
     assert result["ok"] is False
     assert result["error"] == "unsupported_host"

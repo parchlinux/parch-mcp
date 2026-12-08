@@ -35,6 +35,8 @@ dev = [
   "pytest>=8.0.0",
   "pytest-asyncio>=0.23.0",
   "respx>=0.21.0",
+  "ruff>=0.8.0",
+  "mypy>=1.13.0",
 ]
 
 [project.scripts]
@@ -59,4 +61,47 @@ dev = [
   "pytest>=8.0.0",
   "pytest-asyncio>=0.23.0",
   "respx>=0.21.0",
+  "ruff>=0.8.0",
+  "mypy>=1.13.0",
 ]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+select = [
+  "E",    # pycodestyle errors
+  "F",    # pyflakes
+  "W",    # pycodestyle warnings
+  "I",    # isort
+  "UP",   # pyupgrade
+  "B",    # bugbear
+  "C4",   # comprehensions
+  "SIM",  # simplify
+  "RUF",  # ruff-specific
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["parch_ops_server"]
+
+[tool.mypy]
+python_version = "3.11"
+check_untyped_defs = true
+disallow_incomplete_defs = true
+disallow_untyped_defs = true
+no_implicit_optional = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+warn_return_any = true
+
+[[tool.mypy.overrides]]
+module = ["bs4.*", "markdownify.*", "respx.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "tests.*"
+disallow_untyped_defs = false
+disallow_incomplete_defs = false
+warn_unused_ignores = false
+disable_error_code = ["union-attr", "index", "attr-defined", "no-untyped-def"]

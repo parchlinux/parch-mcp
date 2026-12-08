@@ -17,13 +17,14 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
+from ._cache import TTLCache, shared_cache
 from ._common import (
     DEFAULT_TIMEOUT,
-    USER_AGENT,
     html_to_markdown,
     html_to_text,
     truncate,
 )
+from ._http import shared_client
 
 logger = logging.getLogger(__name__)
 
@@ -57,24 +58,31 @@ class ForumClient:
         base_url: str = PARCH_FORUM_BASE,
         timeout: float = DEFAULT_TIMEOUT,
         client: httpx.AsyncClient | None = None,
+        cache: TTLCache | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self._client = client
+        self.cache = cache if cache is not None else shared_cache
 
     @asynccontextmanager
     async def _http(self) -> AsyncIterator[httpx.AsyncClient]:
         if self._client is not None:
             yield self._client
             return
-        async with httpx.AsyncClient(
-            headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
-            timeout=self.timeout,
-            follow_redirects=True,
-        ) as client:
-            yield client
+        # Yield the process-wide pooled client without closing it.
+        yield shared_client()
 
     async def search(self, query: str, *, limit: int = 10) -> dict[str, object]:
+        """Search forum topics and posts via ``/search.json``."""
+
+        limit = max(1, min(int(limit), 30))
+        return await self.cache.get_or_set(
+            ("forum", "search", self.base_url, query.strip(), limit),
+            lambda: self._search_uncached(query, limit=limit),
+        )
+
+    async def _search_uncached(self, query: str, *, limit: int = 10) -> dict[str, object]:
         """Search forum topics and posts via ``/search.json``."""
 
         query = query.strip()
@@ -116,7 +124,8 @@ class ForumClient:
             best = blurb_by_topic.get(topic_id)
             excerpt = ""
             if best:
-                excerpt = html_to_text(str(best.get("blurb") or best.get("excerpt") or best.get("cooked") or ""), limit=400)
+                blurb = str(best.get("blurb") or best.get("excerpt") or best.get("cooked") or "")
+                excerpt = html_to_text(blurb, limit=400)
             if not excerpt:
                 excerpt = html_to_text(str(topic.get("excerpt") or ""), limit=400)
             slug = topic.get("slug") or "topic"
@@ -148,6 +157,14 @@ class ForumClient:
         }
 
     async def get_topic(self, topic_id: str | int, *, max_posts: int = 30) -> dict[str, object]:
+        """Fetch a full topic thread and convert posts to Markdown."""
+
+        return await self.cache.get_or_set(
+            ("forum", "topic", self.base_url, normalize_topic_id(topic_id), max_posts),
+            lambda: self._get_topic_uncached(topic_id, max_posts=max_posts),
+        )
+
+    async def _get_topic_uncached(self, topic_id: str | int, *, max_posts: int = 30) -> dict[str, object]:
         """Fetch a full topic thread and convert posts to Markdown."""
 
         normalized = normalize_topic_id(topic_id)

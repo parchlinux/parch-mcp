@@ -14,12 +14,14 @@ from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 from urllib.parse import quote
 
 import httpx
 
-from ._common import DEFAULT_TIMEOUT, USER_AGENT, truncate
+from ._cache import TTLCache, shared_cache
+from ._common import DEFAULT_TIMEOUT, truncate
+from ._http import shared_client
 
 AUR_RPC = "https://aur.archlinux.org/rpc/v5"
 AUR_CGIT = "https://aur.archlinux.org/cgit/aur.git/plain"
@@ -152,8 +154,9 @@ RULES: tuple[Rule, ...] = (
     _rule(
         "hardcoded-ip",
         "medium",
-        r"\b(?!127\.0\.0\.1\b|0\.0\.0\.0\b|255\.255\.255\.255\b)(?:\d{1,3}\.){3}\d{1,3}\b",
-        "A hard-coded IP address is present.",
+        r"\b(?!127\.|10\.|0\.|169\.254\.|172\.(?:1[6-9]|2\d|3[01])\.|192\.168\.|255\.)"
+        r"(?:\d{1,3}\.){3}\d{1,3}\b",
+        "A hard-coded public IP address is present.",
         "Prefer a named, documented host and verify downloads with checksums.",
     ),
     _rule(
@@ -205,6 +208,34 @@ RULES: tuple[Rule, ...] = (
         "The immutable attribute is set on a file.",
         "Packaging should not lock files with chattr.",
     ),
+    _rule(
+        "curl-insecure",
+        "medium",
+        r"\bcurl\b[^|;\n]{0,200}\s(?:-k|--insecure)\b",
+        "curl disables TLS verification (--insecure/-k).",
+        "Verify downloads with checksums instead of disabling certificate checks.",
+    ),
+    _rule(
+        "wget-insecure",
+        "medium",
+        r"\bwget\b[^|;\n]{0,200}--no-check-certificate\b",
+        "wget disables TLS verification (--no-check-certificate).",
+        "Verify downloads with checksums instead of disabling certificate checks.",
+    ),
+    _rule(
+        "gpg-recv-keys",
+        "medium",
+        r"\bgpg\b[^\n]*--recv-keys\b",
+        "GPG keys are fetched from a keyserver at build time.",
+        "Pin and verify key fingerprints out-of-band instead of trusting the keyserver.",
+    ),
+    _rule(
+        "double-base64",
+        "critical",
+        r"base64\s+(?:-d|--decode)\b[^\n]*base64\s+(?:-d|--decode)\b",
+        "Content is base64-decoded more than once, a classic payload-obfuscation pattern.",
+        "Do not build this PKGBUILD; request deobfuscated, verifiable sources.",
+    ),
 )
 
 
@@ -222,8 +253,9 @@ def audit_pkgbuild(content: str, *, package: str | None = None) -> dict[str, obj
     findings: list[dict[str, object]] = []
     seen: set[tuple[str, int]] = set()
     critical_download_lines: set[int] = set()
+    lines = content.splitlines()
 
-    for line_number, raw_line in enumerate(content.splitlines(), start=1):
+    for line_number, raw_line in enumerate(lines, start=1):
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -242,6 +274,10 @@ def audit_pkgbuild(content: str, *, package: str | None = None) -> dict[str, obj
                     "snippet": truncate(line, 240),
                     "message": rule.message,
                     "recommendation": rule.recommendation,
+                    "context": {
+                        "before": lines[line_number - 2].rstrip() if line_number >= 2 else "",
+                        "after": lines[line_number].rstrip() if line_number < len(lines) else "",
+                    },
                 }
             )
             if rule.rule_id in {
@@ -260,13 +296,17 @@ def audit_pkgbuild(content: str, *, package: str | None = None) -> dict[str, obj
             finding["rule_id"] == "network-fetch"
             and finding["line"] in critical_download_lines
             and any(
-                other["line"] == finding["line"] and other["rule_id"] != "network-fetch"
-                for other in findings
+                other["line"] == finding["line"] and other["rule_id"] != "network-fetch" for other in findings
             )
         )
     ]
 
-    findings.sort(key=lambda item: (SEVERITY_ORDER.get(str(item["severity"]), 9), int(item["line"])))
+    findings.sort(
+        key=lambda item: (
+            SEVERITY_ORDER.get(str(item["severity"]), 9),
+            int(item["line"]) if isinstance(item["line"], int) else 0,
+        )
+    )
 
     severities = {str(item["severity"]) for item in findings}
     if "critical" in severities:
@@ -286,7 +326,7 @@ def audit_pkgbuild(content: str, *, package: str | None = None) -> dict[str, obj
         score = 10
         recommendation = "No suspicious patterns matched, but always review the PKGBUILD manually."
 
-    counts = {severity: 0 for severity in SEVERITY_ORDER}
+    counts = dict.fromkeys(SEVERITY_ORDER, 0)
     for finding in findings:
         counts[str(finding["severity"])] = counts.get(str(finding["severity"]), 0) + 1
 
@@ -436,25 +476,32 @@ class AURClient:
         cgit_url: str = AUR_CGIT,
         timeout: float = DEFAULT_TIMEOUT,
         client: httpx.AsyncClient | None = None,
+        cache: TTLCache | None = None,
     ) -> None:
         self.rpc_url = rpc_url.rstrip("/")
         self.cgit_url = cgit_url.rstrip("/")
         self.timeout = timeout
         self._client = client
+        self.cache = cache if cache is not None else shared_cache
 
     @asynccontextmanager
     async def _http(self) -> AsyncIterator[httpx.AsyncClient]:
         if self._client is not None:
             yield self._client
             return
-        async with httpx.AsyncClient(
-            headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
-            timeout=self.timeout,
-            follow_redirects=True,
-        ) as client:
-            yield client
+        # Yield the process-wide pooled client without closing it.
+        yield shared_client()
 
     async def search(self, query: str, *, limit: int = 10) -> dict[str, object]:
+        """Search AUR packages by name and description."""
+
+        limit = max(1, min(int(limit), 50))
+        return await self.cache.get_or_set(
+            ("aur", "search", self.rpc_url, query.strip(), limit),
+            lambda: self._search_uncached(query, limit=limit),
+        )
+
+    async def _search_uncached(self, query: str, *, limit: int = 10) -> dict[str, object]:
         """Search AUR packages by name and description."""
 
         query = query.strip()
@@ -496,6 +543,15 @@ class AURClient:
         """Fetch AUR metadata for one or more package names."""
 
         names = [name.strip() for name in packages if str(name).strip()]
+        names = names[:50]
+        return await self.cache.get_or_set(
+            ("aur", "info", self.rpc_url, tuple(names)),
+            lambda: self._info_uncached(names),
+        )
+
+    async def _info_uncached(self, names: list[str]) -> dict[str, object]:
+        """Fetch AUR metadata for one or more package names."""
+
         if not names:
             return {"ok": False, "error": "empty_package", "message": "At least one package is required."}
         names = names[:50]
@@ -533,6 +589,14 @@ class AURClient:
         }
 
     async def get_pkgbuild(self, package: str) -> dict[str, object]:
+        """Download a package's PKGBUILD text from cgit without executing it."""
+
+        return await self.cache.get_or_set(
+            ("aur", "pkgbuild", self.cgit_url, package.strip()),
+            lambda: self._get_pkgbuild_uncached(package),
+        )
+
+    async def _get_pkgbuild_uncached(self, package: str) -> dict[str, object]:
         """Download a package's PKGBUILD text from cgit without executing it."""
 
         package = package.strip()
@@ -587,7 +651,7 @@ class AURClient:
         metadata = await self.info([package])
         if not metadata.get("ok"):
             return metadata
-        packages = list(metadata.get("packages", []))  # type: ignore[arg-type]
+        packages = list(cast("list[dict[str, Any]]", metadata.get("packages") or []))
         if not packages:
             return {
                 "ok": False,
@@ -612,5 +676,7 @@ class AURClient:
             }
             if pkgbuild.get("ok") and isinstance(pkgbuild.get("content"), str):
                 report["risk"] = audit_pkgbuild(str(pkgbuild["content"]), package=package)
-                report["pkgbuild"]["content"] = truncate(str(pkgbuild["content"]), 200_000)
+                pkgbuild_summary = report.get("pkgbuild")
+                if isinstance(pkgbuild_summary, dict):
+                    pkgbuild_summary["content"] = truncate(str(pkgbuild["content"]), 200_000)
         return report

@@ -82,7 +82,9 @@ async def test_wiki_rest_search_and_page() -> None:
     assert search["results"][0]["url"] == "https://wiki.test/en/systemd-boot"
     assert page["ok"] is True
     assert page["source"] == "parch-wiki"
-    assert "bootctl install" in page["content"]
+    page_content = page["content"]
+    assert isinstance(page_content, str)
+    assert "bootctl install" in page_content
 
 
 async def test_wiki_falls_back_to_arch_wiki() -> None:
@@ -142,9 +144,7 @@ async def test_forum_search_and_topic() -> None:
                 "last_posted_at": "2026-01-02T00:00:00Z",
             }
         ],
-        "posts": [
-            {"topic_id": 42, "blurb": "The <b>network</b> card is not detected."}
-        ],
+        "posts": [{"topic_id": 42, "blurb": "The <b>network</b> card is not detected."}],
     }
     topic_payload = {
         "id": 42,
@@ -192,3 +192,85 @@ async def test_forum_search_and_topic() -> None:
     assert topic["solved_by"] == "bob"
     assert topic["posts_returned"] == 2
     assert "`linux-firmware`" in topic["posts"][1]["content"]
+
+
+async def test_ttl_cache_reuses_and_copies() -> None:
+    from parch_ops_server.clients._cache import TTLCache
+
+    calls = 0
+
+    async def factory() -> dict[str, object]:
+        nonlocal calls
+        calls += 1
+        return {"n": calls}
+
+    cache = TTLCache(ttl=60)
+    first = await cache.get_or_set("key", factory)
+    second = await cache.get_or_set("key", factory)
+    assert calls == 1
+    assert first == {"n": 1} == second
+    first["n"] = 999  # mutating a returned value must not poison the cache
+    again = await cache.get_or_set("key", factory)
+    assert again == {"n": 1}
+
+    disabled = TTLCache(ttl=0)
+    assert await disabled.get_or_set("key", factory) == {"n": 2}
+
+
+async def test_retrying_transport_retries_503() -> None:
+    from parch_ops_server.clients._http import RetryingTransport
+
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(503)
+        return httpx.Response(200, json={"ok": True})
+
+    transport = RetryingTransport(httpx.MockTransport(handler), retries=2)
+    async with httpx.AsyncClient(transport=transport) as client:
+        response = await client.get("https://example.test/")
+    assert attempts == 2
+    assert response.status_code == 200
+
+
+async def test_shared_client_is_reused_across_clients() -> None:
+    from parch_ops_server.clients._cache import TTLCache
+    from parch_ops_server.clients._http import aclose_shared_client
+
+    forum_one = ForumClient(cache=TTLCache(ttl=0))
+    forum_two = ForumClient(cache=TTLCache(ttl=0))
+    try:
+        async with forum_one._http() as first, forum_two._http() as second:
+            assert first is second
+    finally:
+        await aclose_shared_client()
+
+
+async def test_forum_search_uses_cache(monkeypatch) -> None:
+    import asyncio
+
+    from parch_ops_server.clients._cache import TTLCache
+
+    payload = {"topics": [{"id": 7, "title": "Boot issue", "slug": "boot-issue"}], "posts": []}
+    call_count = 0
+
+    def counting_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        return httpx.Response(200, json=payload)
+
+    transport = httpx.MockTransport(counting_handler)
+    client = httpx.AsyncClient(transport=transport)
+    forum = ForumClient(base_url="https://forum.test", client=client, cache=TTLCache(ttl=60))
+    try:
+        first = await forum.search("boot")
+        await asyncio.sleep(0)
+        second = await forum.search("boot")
+        assert first == second
+        assert first["ok"] is True
+        assert call_count == 1
+    finally:
+        await client.aclose()

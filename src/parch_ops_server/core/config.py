@@ -13,15 +13,14 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import cast
 
 PACMAN_CONF = Path("/etc/pacman.conf")
 MAKEPKG_CONF = Path("/etc/makepkg.conf")
 
 PARCH_REPOS = frozenset({"world", "void"})
 COMMUNITY_REPOS = frozenset({"chaotic-aur"})
-UPSTREAM_REPOS = frozenset(
-    {"core", "extra", "multilib", "core-testing", "extra-testing", "multilib-testing"}
-)
+UPSTREAM_REPOS = frozenset({"core", "extra", "multilib", "core-testing", "extra-testing", "multilib-testing"})
 DEBUG_REPOS = frozenset({"core-debug", "extra-debug", "multilib-debug"})
 
 MULTI_OPTION_KEYS = frozenset(
@@ -113,6 +112,10 @@ class PacmanConfig:
     @property
     def ignored_packages(self) -> list[str]:
         return _as_list(self.options.get("IgnorePkg"))
+
+    @property
+    def held_packages(self) -> list[str]:
+        return _as_list(self.options.get("HoldPkg"))
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -233,9 +236,7 @@ def analyze_pacman_conf(config: PacmanConfig, *, is_parch: bool = True) -> dict[
             warnings.append({"severity": "warning", "message": error})
 
     if not repos:
-        warnings.append(
-            {"severity": "critical", "message": "No package repositories are enabled."}
-        )
+        warnings.append({"severity": "critical", "message": "No package repositories are enabled."})
 
     if is_parch:
         missing = [name for name in ("world", "void") if name not in lower_repos]
@@ -256,18 +257,12 @@ def analyze_pacman_conf(config: PacmanConfig, *, is_parch: bool = True) -> dict[
             )
 
     if "core" not in lower_repos:
-        warnings.append(
-            {"severity": "high", "message": "Upstream [core] repository is not enabled."}
-        )
+        warnings.append({"severity": "high", "message": "Upstream [core] repository is not enabled."})
     if "extra" not in lower_repos:
-        warnings.append(
-            {"severity": "high", "message": "Upstream [extra] repository is not enabled."}
-        )
+        warnings.append({"severity": "high", "message": "Upstream [extra] repository is not enabled."})
 
     if any(name in DEBUG_REPOS for name in lower_repos):
-        recommendations.append(
-            "Debug repositories are enabled; disable them unless debugging packages."
-        )
+        recommendations.append("Debug repositories are enabled; disable them unless debugging packages.")
 
     for repo in config.repos:
         if repo.category == "unknown":
@@ -306,20 +301,15 @@ def analyze_pacman_conf(config: PacmanConfig, *, is_parch: bool = True) -> dict[
             }
         )
     if parallel_count == 0:
-        recommendations.append(
-            "Consider setting ParallelDownloads = 5 (or higher) to speed up downloads."
-        )
+        recommendations.append("Consider setting ParallelDownloads = 5 (or higher) to speed up downloads.")
     elif parallel_count == 1:
-        recommendations.append(
-            "ParallelDownloads = 1 disables parallel downloads; consider raising it."
-        )
+        recommendations.append("ParallelDownloads = 1 disables parallel downloads; consider raising it.")
 
     if config.ignored_packages:
         warnings.append(
             {
                 "severity": "info",
-                "message": "Packages are pinned via IgnorePkg: "
-                + ", ".join(config.ignored_packages),
+                "message": "Packages are pinned via IgnorePkg: " + ", ".join(config.ignored_packages),
             }
         )
         recommendations.append(
@@ -328,9 +318,7 @@ def analyze_pacman_conf(config: PacmanConfig, *, is_parch: bool = True) -> dict[
 
     download_user = str(config.options.get("DownloadUser", ""))
     if not download_user:
-        recommendations.append(
-            "Consider DownloadUser = alpm to avoid downloading packages as root."
-        )
+        recommendations.append("Consider DownloadUser = alpm to avoid downloading packages as root.")
 
     severities = [item["severity"] for item in warnings]
     if "critical" in severities:
@@ -453,11 +441,9 @@ def build_config_report(
     report = analyze_pacman_conf(pacman, is_parch=is_parch)
     report["makepkg"] = makepkg.as_dict()
 
-    build_warnings = list(report["warnings"])  # type: ignore[arg-type]
+    build_warnings = cast("list[dict[str, object]]", report.get("warnings") or [])
     if makepkg.errors:
-        build_warnings.extend(
-            {"severity": "warning", "message": error} for error in makepkg.errors
-        )
+        build_warnings.extend({"severity": "warning", "message": error} for error in makepkg.errors)
     if makepkg.makeflags and re.search(r"(^|\s)-j\s*1(\s|$)", makepkg.makeflags):
         build_warnings.append(
             {
@@ -466,7 +452,7 @@ def build_config_report(
             }
         )
     if not makepkg.pkgdest:
-        report["recommendations"].append(  # type: ignore[union-attr]
+        cast("list[object]", report["recommendations"]).append(
             "Set PKGDEST in makepkg.conf to keep built packages out of the source tree."
         )
     report["warnings"] = build_warnings
@@ -474,7 +460,13 @@ def build_config_report(
 
 
 def enabled_repository_categories(config: PacmanConfig) -> dict[str, list[str]]:
-    categories: dict[str, list[str]] = {"parch": [], "upstream": [], "community": [], "debug": [], "unknown": []}
+    categories: dict[str, list[str]] = {
+        "parch": [],
+        "upstream": [],
+        "community": [],
+        "debug": [],
+        "unknown": [],
+    }
     for repo in config.repos:
         categories.setdefault(repo.category, []).append(repo.name)
     return categories

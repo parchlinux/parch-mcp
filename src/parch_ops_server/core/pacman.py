@@ -10,10 +10,40 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import cast
 
+from .config import PacmanConfig, load_pacman_conf
 from .exec import CommandResult, command_exists, host_guard, run_command, run_privileged
 
 PACMAN_LOCK = Path("/var/lib/pacman/db.lck")
+
+# Core packages whose accidental removal can leave the host unbootable.
+PROTECTED_BASE_PACKAGES = frozenset(
+    {
+        "base",
+        "base-devel",
+        "filesystem",
+        "glibc",
+        "bash",
+        "coreutils",
+        "systemd",
+        "systemd-libs",
+        "systemd-sysvcompat",
+        "pacman",
+        "pacman-mirrorlist",
+        "archlinux-keyring",
+        "parch-keyring",
+        "grub",
+        "grub-bios",
+        "mkinitcpio",
+        "dracut",
+        "refind",
+        "efibootmgr",
+    }
+)
+
+# Parch/Arch kernel packages smaller than this vocabulary list.
+_KERNEL_PREFIXES = ("linux",)
 
 _SEARCH_LINE_RE = re.compile(
     r"^(?:(?P<repo>[^\s/]+)/)?(?P<name>[^\s/]+)\s+(?P<version>\S+)(?P<flags>(?:\s+\[[^\]]*\])*)\s*$"
@@ -73,12 +103,14 @@ def parse_search_output(text: str, *, local: bool = False) -> list[dict[str, obj
         )
         descriptions.append([])
 
-    for package, description in zip(packages, descriptions):
+    for package, description in zip(packages, descriptions, strict=False):
         package["description"] = " ".join(part for part in description if part)
     return packages
 
 
-def _merge_installed(sync: list[dict[str, object]], local: list[dict[str, object]]) -> list[dict[str, object]]:
+def _merge_installed(
+    sync: list[dict[str, object]], local: list[dict[str, object]]
+) -> list[dict[str, object]]:
     installed = {str(item["name"]) for item in local}
     for item in sync:
         item["installed"] = bool(item["installed"]) or str(item["name"]) in installed
@@ -164,7 +196,24 @@ def normalize_info(fields: dict[str, str], *, scope: str) -> dict[str, object]:
         snake = _snake(key)
         if snake in _INFO_LIST_KEYS:
             normalized[snake] = value.split()
-        elif snake in {"name", "version", "description", "architecture", "url", "repository", "packager", "reason", "validation", "installed_size", "download_size", "build_date", "install_date", "signature", "md5_sum", "sha_256_sum"}:
+        elif snake in {
+            "name",
+            "version",
+            "description",
+            "architecture",
+            "url",
+            "repository",
+            "packager",
+            "reason",
+            "validation",
+            "installed_size",
+            "download_size",
+            "build_date",
+            "install_date",
+            "signature",
+            "md5_sum",
+            "sha_256_sum",
+        }:
             normalized[snake] = value
         else:
             normalized[snake] = value
@@ -284,8 +333,48 @@ async def list_orphans() -> dict[str, object]:
     return {"ok": True, "count": len(names), "orphans": names}
 
 
+def _is_protected_base(name: str) -> bool:
+    lowered = name.lower()
+    if lowered in PROTECTED_BASE_PACKAGES:
+        return True
+    kernel_re = r"^linux(?:-(?:lts|zen|hardened|rt(?:-lts)?|parch\d*))?$"
+    return re.match(kernel_re, lowered) is not None
+
+
+def _protected_reason(name: str, pinned: set[str]) -> str:
+    if name.lower() in pinned:
+        return "held via pacman.conf (IgnorePkg/HoldPkg)"
+    return "protected base or kernel package; removal must be deliberate, not automatic"
+
+
+async def _orphan_details(orphans: list[str]) -> dict[str, dict[str, object]]:
+    """Look up install reason and reverse dependencies for each orphan package."""
+
+    if not orphans:
+        return {}
+    result = await run_command(["pacman", "-Qi", *orphans], timeout=30.0)
+    details: dict[str, dict[str, object]] = {}
+    for block in result.stdout.split("\n\n"):
+        if not block.strip():
+            continue
+        fields = parse_info_output(block)
+        name = fields.get("Name") or ""
+        if not name:
+            continue
+        details[name] = {
+            "name": name,
+            "install_reason": fields.get("Install Reason") or "unknown",
+            "required_by": fields.get("Depended On By") or "None",
+        }
+    return details
+
+
 async def manage_orphans(*, confirm: bool = False) -> dict[str, object]:
-    """Preview orphan removal; actually remove only with explicit confirmation."""
+    """Preview orphan removal; actually remove only with explicit confirmation.
+
+    Orphans that are held via ``IgnorePkg``/``HoldPkg`` or belong to the
+    protected base/kernel set are always excluded from removal.
+    """
 
     error = _guard("parch_manage_orphans")
     if error:
@@ -293,39 +382,80 @@ async def manage_orphans(*, confirm: bool = False) -> dict[str, object]:
     listing = await list_orphans()
     if not listing.get("ok"):
         return listing
-    orphans = list(listing.get("orphans", []))  # type: ignore[arg-type]
+    orphans = list(cast("list[str]", listing.get("orphans") or []))
+    if not orphans:
+        return {
+            "ok": True,
+            "dry_run": not confirm,
+            "count": 0,
+            "orphans": [],
+            "details": [],
+            "protected": [],
+            "command": [],
+            "message": "There are no orphan packages to remove.",
+        }
 
-    preview = {
+    try:
+        config: PacmanConfig = load_pacman_conf()
+    except Exception:  # config must never block orphan preview; fall back to empty config
+        config = PacmanConfig()
+    pinned = set(config.ignored_packages) | set(config.held_packages)
+    pinned_lower = {name.lower() for name in pinned}
+    protected = sorted(
+        (name for name in orphans if name.lower() in pinned_lower or _is_protected_base(name)),
+        key=str.casefold,
+    )
+    protected_names = set(protected)
+    removable = [name for name in orphans if name not in protected_names]
+    details = await _orphan_details(orphans)
+
+    protected_report = [{"name": name, "reason": _protected_reason(name, pinned_lower)} for name in protected]
+    preview: dict[str, object] = {
         "ok": True,
         "dry_run": not confirm,
-        "count": len(orphans),
-        "orphans": orphans,
-        "command": ["sudo", "pacman", "-Rns", "--noconfirm", *orphans] if orphans else [],
+        "count": len(removable),
+        "orphans": removable,
+        "details": [details.get(name, {"name": name}) for name in removable],
+        "protected": protected_report,
+        "command": ["sudo", "pacman", "-Rns", "--noconfirm", *removable] if removable else [],
     }
-    if not orphans:
-        preview["message"] = "There are no orphan packages to remove."
-        return preview
+    if protected:
+        preview["protected_count"] = len(protected)
     if not confirm:
         preview["message"] = (
-            f"Would remove {len(orphans)} orphan package(s). Re-run with confirm=true to proceed."
+            f"Would remove {len(removable)} orphan package(s)."
+            + (f" {len(protected)} protected orphan(s) are excluded." if protected else "")
+            + " Re-run with confirm=true to proceed."
         )
         preview["destructive"] = True
         return preview
 
+    if not removable:
+        preview["message"] = (
+            "All orphans are protected; nothing was removed. Remove them manually if you are sure."
+        )
+        preview["dry_run"] = False
+        return preview
+
     removal = await run_privileged(
-        ["pacman", "-Rns", "--noconfirm", *[str(name) for name in orphans]],
+        ["pacman", "-Rns", "--noconfirm", *[str(name) for name in removable]],
         timeout=120.0,
     )
+    message = "Orphan removal completed." if removal.ok else "Orphan removal failed."
+    if protected:
+        message += f" {len(protected)} protected orphan(s) were excluded."
     return {
         "ok": removal.ok,
         "dry_run": False,
-        "count": len(orphans),
-        "orphans": orphans,
+        "count": len(removable),
+        "orphans": removable,
+        "details": [details.get(name, {"name": name}) for name in removable],
+        "protected": protected_report,
         "returncode": removal.returncode,
         "stdout": removal.stdout,
         "stderr": removal.stderr,
         "error": removal.error,
-        "message": "Orphan removal completed." if removal.ok else "Orphan removal failed.",
+        "message": message,
     }
 
 
@@ -425,7 +555,7 @@ async def query_ownership(mode: str, target: str) -> dict[str, object]:
         result = await run_command(["pacman", "-F", target], timeout=60.0)
         if result.ok:
             matches = []
-            current: dict[str, str] | None = None
+            current: dict[str, object] | None = None
             for line in result.stdout.splitlines():
                 if not line.strip():
                     continue

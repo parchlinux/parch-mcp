@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import sys
-from typing import Any
+from typing import Any, cast
 
 from mcp.server import MCPServer
 from mcp.types import ToolAnnotations
@@ -83,9 +83,15 @@ mcp = MCPServer(
     log_level="INFO",
 )
 
-READ_ONLY_LOCAL = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
-READ_ONLY_NETWORK = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=True)
-DESTRUCTIVE_LOCAL = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=False)
+READ_ONLY_LOCAL = ToolAnnotations(
+    read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False
+)
+READ_ONLY_NETWORK = ToolAnnotations(
+    read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=True
+)
+DESTRUCTIVE_LOCAL = ToolAnnotations(
+    read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=False
+)
 
 
 # ---------------------------------------------------------------------------
@@ -161,8 +167,7 @@ async def parch_search_forum(query: str, limit: int = 10) -> dict[str, Any]:
     name="parch_get_forum_topic",
     title="Get forum topic",
     description=(
-        "Fetch a Parch forum topic thread as Markdown, including solved status, tags, and "
-        "post metadata."
+        "Fetch a Parch forum topic thread as Markdown, including solved status, tags, and post metadata."
     ),
     annotations=READ_ONLY_NETWORK,
 )
@@ -265,7 +270,9 @@ async def parch_search_aur(query: str, limit: int = 10) -> dict[str, Any]:
     ),
     annotations=READ_ONLY_NETWORK,
 )
-async def parch_audit_pkgbuild(package: str | None = None, pkgbuild: str | None = None, include_content: bool = True) -> dict[str, Any]:
+async def parch_audit_pkgbuild(
+    package: str | None = None, pkgbuild: str | None = None, include_content: bool = True
+) -> dict[str, Any]:
     if pkgbuild is not None and pkgbuild.strip():
         report = analyze_pkgbuild(pkgbuild, package=package)
         if not include_content:
@@ -273,8 +280,9 @@ async def parch_audit_pkgbuild(package: str | None = None, pkgbuild: str | None 
         return report
     if package:
         report = await AURClient().audit(package, include_pkgbuild=True)
-        if not include_content and isinstance(report.get("pkgbuild"), dict):
-            report["pkgbuild"].pop("content", None)  # type: ignore[union-attr]
+        pkgbuild_info = report.get("pkgbuild")
+        if not include_content and isinstance(pkgbuild_info, dict):
+            pkgbuild_info.pop("content", None)
         return report
     return {
         "ok": False,
@@ -299,10 +307,7 @@ async def parch_diagnose_system(boot_error_lines: int = 25) -> dict[str, Any]:
 @mcp.tool(
     name="parch_query_history",
     title="Query pacman history",
-    description=(
-        "Read recent /var/log/pacman.log entries. filter is one of: all, package, failures, "
-        "sync."
-    ),
+    description=("Read recent /var/log/pacman.log entries. filter is one of: all, package, failures, sync."),
     annotations=READ_ONLY_LOCAL,
 )
 async def parch_query_history(filter: str = "all", limit: int = 100) -> dict[str, Any]:
@@ -377,7 +382,8 @@ async def parchforum_topic_resource(topic_id: str) -> str:
         f"- Solved: {topic.get('solved')}",
         "",
     ]
-    for post in topic.get("posts", []):  # type: ignore[union-attr]
+    posts = cast("list[dict[str, Any]]", topic.get("posts") or [])
+    for post in posts:
         lines.append(f"## Post #{post.get('post_number')} — {post.get('username')}")
         lines.append("")
         lines.append(str(post.get("content") or ""))
@@ -404,7 +410,14 @@ async def parchrepo_resource(package: str) -> str:
 async def aur_pkgbuild_resource(package: str) -> str:
     result = await AURClient().get_pkgbuild(package)
     if not result.get("ok"):
-        return _json({"ok": False, "package": package, "error": result.get("error"), "message": result.get("message")})
+        return _json(
+            {
+                "ok": False,
+                "package": package,
+                "error": result.get("error"),
+                "message": result.get("message"),
+            }
+        )
     return str(result.get("content") or "")
 
 

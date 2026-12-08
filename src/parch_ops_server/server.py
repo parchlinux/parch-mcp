@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import sys
-from typing import Any
+from typing import Any, cast
 
 from mcp.server import MCPServer
 from mcp.types import ToolAnnotations
@@ -21,6 +21,7 @@ from mcp.types import ToolAnnotations
 from .clients.aur import AURClient
 from .clients.aur import audit_pkgbuild as analyze_pkgbuild
 from .clients.forum import ForumClient
+from .clients.news import NewsClient, summarize_items
 from .clients.wiki import WikiClient
 from .core.config import build_config_report, load_pacman_conf
 from .core.distro import detect_distro
@@ -41,6 +42,9 @@ from .core.system import (
     collect_system_info,
     diagnose_system,
     get_failed_services,
+    get_flatpak_updates,
+    get_service_info,
+    get_service_logs,
 )
 
 logger = logging.getLogger(__name__)
@@ -73,7 +77,7 @@ mcp = MCPServer(
         "Clean-room MCP server for Parch Linux: distro detection, Parch/Arch wiki and "
         "forum search, pacman diagnostics, AUR metadata, and static PKGBUILD auditing."
     ),
-    version="0.1.0",
+    version="0.2.0",
     instructions=(
         "Use read-only tools for diagnosis first. Host package/diagnostic tools require a "
         "Parch or Arch Linux host. Never claim a PKGBUILD is safe based only on the static "
@@ -83,9 +87,15 @@ mcp = MCPServer(
     log_level="INFO",
 )
 
-READ_ONLY_LOCAL = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
-READ_ONLY_NETWORK = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=True)
-DESTRUCTIVE_LOCAL = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=False)
+READ_ONLY_LOCAL = ToolAnnotations(
+    read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False
+)
+READ_ONLY_NETWORK = ToolAnnotations(
+    read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=True
+)
+DESTRUCTIVE_LOCAL = ToolAnnotations(
+    read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=False
+)
 
 
 # ---------------------------------------------------------------------------
@@ -143,8 +153,60 @@ async def parch_search_wiki(query: str, limit: int = 5, include_arch_fallback: b
     ),
     annotations=READ_ONLY_NETWORK,
 )
-async def parch_get_wiki_page(slug: str, source: str = "auto") -> dict[str, Any]:
-    return await WikiClient().get_page(slug, source=source)
+async def parch_get_wiki_page(slug: str, source: str = "auto", locale: str = "en") -> dict[str, Any]:
+    return await WikiClient().get_page(slug, source=source, locale=locale)
+
+
+@mcp.tool(
+    name="parch_get_service",
+    title="Get systemd unit state",
+    description=(
+        "Read-only systemd unit state via `systemctl show`: load/active/sub states, "
+        "enabled state, main PID, and restart count. Never starts or stops anything."
+    ),
+    annotations=READ_ONLY_LOCAL,
+)
+async def parch_get_service(unit: str) -> dict[str, Any]:
+    return await get_service_info(unit)
+
+
+@mcp.tool(
+    name="parch_get_service_logs",
+    title="Get systemd unit logs",
+    description=(
+        "Read-only recent journal entries for one unit via `journalctl -u`. "
+        "Strictly read-only; never modifies any state."
+    ),
+    annotations=READ_ONLY_LOCAL,
+)
+async def parch_get_service_logs(unit: str, lines: int = 50) -> dict[str, Any]:
+    return await get_service_logs(unit, lines=lines)
+
+
+@mcp.tool(
+    name="parch_get_news",
+    title="Get Arch Linux news",
+    description=(
+        "Latest entries from the Arch Linux news feed. Check this before a full system "
+        "upgrade: manual interventions announced here can break a naive `pacman -Syu`."
+    ),
+    annotations=READ_ONLY_NETWORK,
+)
+async def parch_get_news(limit: int = 5) -> dict[str, Any]:
+    return await NewsClient().latest(limit=limit)
+
+
+@mcp.tool(
+    name="parch_get_flatpak_updates",
+    title="Get Flatpak apps and updates",
+    description=(
+        "List installed Flatpak applications and pending updates. Read-only; "
+        "never installs or updates anything."
+    ),
+    annotations=READ_ONLY_LOCAL,
+)
+async def parch_get_flatpak_updates() -> dict[str, Any]:
+    return await get_flatpak_updates()
 
 
 @mcp.tool(
@@ -161,8 +223,7 @@ async def parch_search_forum(query: str, limit: int = 10) -> dict[str, Any]:
     name="parch_get_forum_topic",
     title="Get forum topic",
     description=(
-        "Fetch a Parch forum topic thread as Markdown, including solved status, tags, and "
-        "post metadata."
+        "Fetch a Parch forum topic thread as Markdown, including solved status, tags, and post metadata."
     ),
     annotations=READ_ONLY_NETWORK,
 )
@@ -265,7 +326,9 @@ async def parch_search_aur(query: str, limit: int = 10) -> dict[str, Any]:
     ),
     annotations=READ_ONLY_NETWORK,
 )
-async def parch_audit_pkgbuild(package: str | None = None, pkgbuild: str | None = None, include_content: bool = True) -> dict[str, Any]:
+async def parch_audit_pkgbuild(
+    package: str | None = None, pkgbuild: str | None = None, include_content: bool = True
+) -> dict[str, Any]:
     if pkgbuild is not None and pkgbuild.strip():
         report = analyze_pkgbuild(pkgbuild, package=package)
         if not include_content:
@@ -273,8 +336,9 @@ async def parch_audit_pkgbuild(package: str | None = None, pkgbuild: str | None 
         return report
     if package:
         report = await AURClient().audit(package, include_pkgbuild=True)
-        if not include_content and isinstance(report.get("pkgbuild"), dict):
-            report["pkgbuild"].pop("content", None)  # type: ignore[union-attr]
+        pkgbuild_info = report.get("pkgbuild")
+        if not include_content and isinstance(pkgbuild_info, dict):
+            pkgbuild_info.pop("content", None)
         return report
     return {
         "ok": False,
@@ -299,10 +363,7 @@ async def parch_diagnose_system(boot_error_lines: int = 25) -> dict[str, Any]:
 @mcp.tool(
     name="parch_query_history",
     title="Query pacman history",
-    description=(
-        "Read recent /var/log/pacman.log entries. filter is one of: all, package, failures, "
-        "sync."
-    ),
+    description=("Read recent /var/log/pacman.log entries. filter is one of: all, package, failures, sync."),
     annotations=READ_ONLY_LOCAL,
 )
 async def parch_query_history(filter: str = "all", limit: int = 100) -> dict[str, Any]:
@@ -377,7 +438,8 @@ async def parchforum_topic_resource(topic_id: str) -> str:
         f"- Solved: {topic.get('solved')}",
         "",
     ]
-    for post in topic.get("posts", []):  # type: ignore[union-attr]
+    posts = cast("list[dict[str, Any]]", topic.get("posts") or [])
+    for post in posts:
         lines.append(f"## Post #{post.get('post_number')} — {post.get('username')}")
         lines.append("")
         lines.append(str(post.get("content") or ""))
@@ -404,7 +466,14 @@ async def parchrepo_resource(package: str) -> str:
 async def aur_pkgbuild_resource(package: str) -> str:
     result = await AURClient().get_pkgbuild(package)
     if not result.get("ok"):
-        return _json({"ok": False, "package": package, "error": result.get("error"), "message": result.get("message")})
+        return _json(
+            {
+                "ok": False,
+                "package": package,
+                "error": result.get("error"),
+                "message": result.get("message"),
+            }
+        )
     return str(result.get("content") or "")
 
 
@@ -470,6 +539,20 @@ async def config_pacman_resource() -> str:
 
 
 @mcp.resource(
+    "news://arch",
+    name="Arch Linux news",
+    description="The five newest Arch Linux news entries as text bullets.",
+    mime_type="text/plain",
+)
+async def news_arch_resource() -> str:
+    result = await NewsClient().latest(limit=5)
+    if not result.get("ok"):
+        return _json({"ok": False, "error": result.get("error"), "message": result.get("message")})
+    items = cast("list[dict[str, object]]", result.get("items") or [])
+    return "# Arch Linux news\n\n" + "\n".join(summarize_items(items)) + "\n"
+
+
+@mcp.resource(
     "mirrors://parch",
     name="Parch mirrors",
     description="Configured mirror URLs and counts, without network probing.",
@@ -512,13 +595,15 @@ def parch_troubleshoot(symptom: str) -> str:
 def parch_safe_upgrade() -> str:
     return (
         "Prepare a safe Parch Linux upgrade. Do not execute the upgrade.\n\n"
-        "1. Call `parch_diagnose_system` and stop if disk free space is under 10% or 2 GiB, "
+        "1. Call `parch_get_news` and read the recent Arch news entries for upgrade-breaking "
+        "manual interventions that affect the pending packages.\n"
+        "2. Call `parch_diagnose_system` and stop if disk free space is under 10% or 2 GiB, "
         "or if the pacman database is locked.\n"
-        "2. Call `parch_test_mirrors` and report the fastest reachable mirrors plus failures.\n"
-        "3. Call `parch_search_forum` for recent upgrade issues and `parch_check_updates` for "
+        "3. Call `parch_test_mirrors` and report the fastest reachable mirrors plus failures.\n"
+        "4. Call `parch_search_forum` for recent upgrade issues and `parch_check_updates` for "
         "the pending package list.\n"
-        "4. Call `parch_analyze_pacman_conf` and flag IgnorePkg pins or signature problems.\n"
-        "5. Produce a checklist for running a full system upgrade (`pacman -Syu`), including "
+        "5. Call `parch_analyze_pacman_conf` and flag IgnorePkg pins or signature problems.\n"
+        "6. Produce a checklist for running a full system upgrade (`pacman -Syu`), including "
         "backup and recovery advice. Wait for explicit user approval before any mutation."
     )
 

@@ -2,8 +2,12 @@
 
 # parch-ops-server
 
+[![CI](https://github.com/parchlinux/parch-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/parchlinux/parch-mcp/actions/workflows/ci.yml)
+
 A clean-room, AGPL-3.0-or-later licensed [Model Context Protocol](https://modelcontextprotocol.io/)
 server for **Parch Linux** operations, documentation lookup, and package auditing.
+
+> This document is also available in [Persian / فارسی](README.fa.md).
 
 The server is written from scratch. It does not copy or translate code from other
 MCP servers, and every runtime dependency uses a permissive license.
@@ -99,6 +103,7 @@ Environment variables:
 | `PARCH_OPS_SSE_PATH` | `/sse` | SSE path |
 | `PARCH_OPS_SSE_MESSAGE_PATH` | `/messages/` | SSE message path |
 | `PARCH_OPS_STATELESS_HTTP` | unset | Set to `1`/`true` for stateless HTTP |
+| `PARCH_OPS_CACHE_TTL` | `120` | TTL (seconds) for the wiki/forum/AUR/news response cache; `0` disables caching |
 
 ## Tools
 
@@ -121,6 +126,14 @@ Environment variables:
 | `parch_query_history` | Filtered pacman log history | No |
 | `parch_analyze_pacman_conf` | Parse and review pacman/makepkg config | No |
 | `parch_test_mirrors` | Concurrent mirror reachability and latency test | No |
+| `parch_get_service` | Read-only systemd unit state via `systemctl show` | No |
+| `parch_get_service_logs` | Read-only `journalctl -u <unit>` output | No |
+| `parch_get_news` | Latest Arch Linux news (check before `-Syu`) | No |
+| `parch_get_flatpak_updates` | Installed Flatpak apps and pending updates | No |
+
+Every search tool clamps its `limit` argument into a documented maximum
+(wiki: 20, forum topics: 30, forum posts: 100, AUR: 50, news: 20, journal/log
+lines: 500) so response envelopes stay predictable.
 
 Read-only tools carry `readOnlyHint=true`. `parch_manage_orphans` carries
 `destructiveHint=true` and returns a dry-run preview unless the caller passes
@@ -144,6 +157,7 @@ Templates:
 - `parchforum://topic/{topic_id}`
 - `parchrepo://{package}`
 - `aur://{package}/pkgbuild`
+- `news://arch`
 
 ## Prompts
 
@@ -152,6 +166,15 @@ Templates:
 - `parch_safe_upgrade` — disk, mirror, forum, config, and update checks before an
   upgrade.
 - `parch_aur_audit(package)` — metadata, PKGBUILD review, and a build decision.
+
+## Reliability
+
+- All network clients share one pooled HTTP connection and automatically retry
+  transient failures (connection errors, HTTP 429/5xx) with exponential backoff.
+- Successful wiki, forum, AUR, and news responses are cached briefly (default
+  120 seconds) so repeated tool calls do not stress the community servers.
+- Orphan removal automatically excludes packages pinned via `IgnorePkg`/`HoldPkg`
+  and protected base/kernel packages, and reports each orphan's install reason.
 
 ## Safety model
 
@@ -184,22 +207,27 @@ src/parch_ops_server/
 ├── core/
 │   ├── distro.py      # Parch/Arch detection
 │   ├── exec.py        # async subprocess runner and host guards
+│   ├── limits.py      # uniform limit clamping for every tool
 │   ├── pacman.py      # pacman queries, updates, orphans, integrity
 │   ├── config.py      # pacman.conf and makepkg.conf parsing/analysis
 │   ├── logs.py        # pacman.log parsing and filtering
 │   ├── mirrors.py     # mirror file parsing and latency probing
-│   └── system.py      # system diagnostics, systemd, journal
+│   └── system.py      # system diagnostics, systemd, journal, flatpak
 └── clients/
     ├── wiki.py        # Parch Wiki REST/GraphQL/HTML + Arch Wiki fallback
     ├── forum.py       # Parch Discourse JSON API
-    └── aur.py         # AUR RPC v5, trust scoring, PKGBUILD scanner
+    ├── news.py        # Arch Linux news RSS client
+    ├── aur.py         # AUR RPC v5, trust scoring, PKGBUILD scanner
+    ├── _http.py       # shared pooled HTTP client with retry transport
+    └── _cache.py      # bounded TTL response cache
 ```
 
 The Parch Wiki currently exposes a Wiki.js REST API at
 `https://wikinext.parchlinux.com/_api`. The client prefers that API, then tries
 GraphQL and HTML fallbacks, and finally falls back to the Arch Wiki for generic
 upstream topics. Responses always include source metadata so callers can tell
-which wiki answered.
+which wiki answered. `parch_get_wiki_page` accepts a `locale` parameter (for
+example `fa`); non-English requests never silently return another locale's page.
 
 ## License
 

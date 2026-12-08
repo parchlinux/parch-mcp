@@ -180,8 +180,7 @@ async def test_mirrors(
 
     semaphore = asyncio.Semaphore(max(1, concurrency))
     targets = [
-        (mirror, build_probe_url(mirror, arch=arch) if urls is None else mirror.url)
-        for mirror in mirrors
+        (mirror, build_probe_url(mirror, arch=arch) if urls is None else mirror.url) for mirror in mirrors
     ]
 
     async with httpx.AsyncClient(
@@ -206,7 +205,7 @@ async def test_mirrors(
         results,
         key=lambda item: (
             0 if item.get("ok") else 1,
-            float(item.get("latency_ms") or 1e12),
+            float(value) if isinstance(value := item.get("latency_ms"), (int, float)) else 1e12,
         ),
     )
     for rank, item in enumerate(ranked, start=1):
@@ -224,7 +223,11 @@ async def test_mirrors(
         "results": ranked,
         "summary": (
             f"{len(reachable)}/{len(ranked)} mirrors reachable"
-            + (f"; fastest: {fastest['label'] or fastest['mirror']} ({fastest['latency_ms']} ms)" if fastest else "")
+            + (
+                f"; fastest: {fastest['label'] or fastest['mirror']} ({fastest['latency_ms']} ms)"
+                if fastest
+                else ""
+            )
         ),
     }
 

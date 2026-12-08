@@ -11,6 +11,7 @@ never block a stdio session waiting for interactive input.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import shutil
@@ -108,9 +109,7 @@ async def run_command(
             env=dict(env) if env is not None else None,
             start_new_session=True,
         )
-        stdout_b, stderr_b = await asyncio.wait_for(
-            proc.communicate(input=stdin_data), timeout=timeout
-        )
+        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(input=stdin_data), timeout=timeout)
     except TimeoutError:
         if proc is not None:
             _terminate(proc)
@@ -126,7 +125,7 @@ async def run_command(
             error=f"command timed out after {timeout:g}s",
         )
         if check:
-            raise CommandExecutionError(result)
+            raise CommandExecutionError(result) from None
         return result
     except FileNotFoundError as exc:
         result = CommandResult(
@@ -166,10 +165,8 @@ def _terminate(proc: asyncio.subprocess.Process) -> None:
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except (ProcessLookupError, PermissionError):
-        try:
+        with contextlib.suppress(ProcessLookupError):  # pragma: no cover - already gone
             proc.terminate()
-        except ProcessLookupError:  # pragma: no cover - already gone
-            pass
 
 
 async def sudo_available(timeout: float = 3.0) -> bool:

@@ -10,7 +10,9 @@ from typing import Any
 from bs4 import BeautifulSoup
 from markdownify import markdownify
 
-USER_AGENT = "parch-ops-server/0.1 (+https://wiki.parchlinux.com/en/)"
+from .. import __version__
+
+USER_AGENT = f"parch-ops-server/{__version__} (+https://wiki.parchlinux.com/en/)"
 DEFAULT_TIMEOUT = 20.0
 MAX_CONTENT_CHARS = 120_000
 

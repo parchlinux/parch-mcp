@@ -27,6 +27,10 @@ EXPECTED_TOOLS = {
     "parch_query_history",
     "parch_analyze_pacman_conf",
     "parch_test_mirrors",
+    "parch_get_service",
+    "parch_get_service_logs",
+    "parch_get_news",
+    "parch_get_flatpak_updates",
 }
 
 
@@ -56,6 +60,7 @@ async def test_resource_and_prompt_registry() -> None:
         "system://services/failed",
         "config://pacman",
         "mirrors://parch",
+        "news://arch",
     } <= resource_uris
 
     templates = await mcp.list_resource_templates()
@@ -151,3 +156,13 @@ def test_configure_logging_targets_stderr() -> None:
     assert root.handlers
     assert root.handlers[0].stream is sys.stderr
     assert root.level == logging.DEBUG
+
+
+def test_version_is_consistent() -> None:
+    import tomllib
+    from pathlib import Path
+
+    from parch_ops_server import __version__
+
+    pyproject = tomllib.loads(Path(__file__).parent.parent.joinpath("pyproject.toml").read_text())
+    assert pyproject["project"]["version"] == __version__

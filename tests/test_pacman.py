@@ -91,10 +91,7 @@ def test_parse_checkupdates_output() -> None:
 
 
 def test_parse_qkk_output() -> None:
-    text = (
-        "warning: neovim: /usr/bin/nvim (Size mismatch)\n"
-        "neovim: 220 total files, 1 missing files\n"
-    )
+    text = "warning: neovim: /usr/bin/nvim (Size mismatch)\nneovim: 220 total files, 1 missing files\n"
     report = pacman.parse_qkk_output("neovim", text, returncode=1)
     assert report["ok"] is True
     assert report["intact"] is False
@@ -121,11 +118,15 @@ async def test_search_packages_merges_installed(monkeypatch) -> None:
     assert result["ok"] is True
     assert result["count"] == 2
     assert result["installed_matches"] == 1
-    assert sum(1 for item in result["packages"] if item["installed"]) == 1
+    packages = result["packages"]
+    assert isinstance(packages, list)
+    assert sum(1 for item in packages if isinstance(item, dict) and item.get("installed")) == 1
     assert calls[0] == ["pacman", "-Ss", "vim"]
 
 
-async def test_search_packages_rejects_empty_query() -> None:
+async def test_search_packages_rejects_empty_query(monkeypatch) -> None:
+    # The empty-query check must fire on any host, so bypass the host guard.
+    monkeypatch.setattr(pacman, "host_guard", lambda tool: None)
     monkeypatch_result = await pacman.search_packages("   ")
     assert monkeypatch_result["ok"] is False
     assert monkeypatch_result["error"] == "empty_query"
@@ -196,3 +197,75 @@ async def test_query_ownership_database(monkeypatch) -> None:
     assert result["count"] == 1
     assert result["matches"][0]["package"] == "extra/neovim"
     assert result["matches"][0]["paths"] == ["usr/bin/nvim", "usr/share/nvim/"]
+
+
+async def test_manage_orphans_protects_held_and_base(monkeypatch) -> None:
+    qi_output = (
+        "Name            : glibc\n"
+        "Install Reason  : Installed as a dependency for another package\n"
+        "Depended On By  : None\n"
+        "\n"
+        "Name            : topwidget\n"
+        "Install Reason  : Installed as a dependency for another package\n"
+        "Depended On By  : None\n"
+    )
+
+    async def fake_orphans():
+        return {"ok": True, "count": 3, "orphans": ["glibc", "zsh", "topwidget"]}
+
+    async def fake_run(command, **kwargs):
+        if command[:3] == ["pacman", "-Qdtq"]:
+            return CommandResult(tuple(command), 0, stdout="glibc\nzsh\ntopwidget\n")
+        if command[:2] == ["pacman", "-Qi"]:
+            return CommandResult(tuple(command), 0, stdout=qi_output)
+        raise AssertionError(command)
+
+    monkeypatch.setattr(pacman, "host_guard", lambda tool: None)
+    monkeypatch.setattr(pacman, "list_orphans", fake_orphans)
+    monkeypatch.setattr(pacman, "run_command", fake_run)
+    monkeypatch.setattr(
+        pacman,
+        "load_pacman_conf",
+        lambda: pacman.PacmanConfig(options={"HoldPkg": ["zsh"]}),
+    )
+
+    preview = await pacman.manage_orphans()
+    assert preview["dry_run"] is True
+    assert preview["orphans"] == ["topwidget"]
+    assert preview["protected_count"] == 2
+    protected = {item["name"]: item["reason"] for item in preview["protected"]}
+    assert protected["glibc"].startswith("protected base")
+    assert protected["zsh"].startswith("held via pacman.conf")
+    details = {item["name"]: item for item in preview["details"]}
+    assert details["topwidget"]["install_reason"].startswith("Installed as a dependency")
+
+
+async def test_manage_orphans_all_protected_never_runs_removal(monkeypatch) -> None:
+    async def fake_orphans():
+        return {"ok": True, "count": 2, "orphans": ["glibc", "systemd"]}
+
+    async def fake_privileged(command, **kwargs):
+        raise AssertionError("removal must not run")
+
+    async def fake_qi(command, **kwargs):
+        return CommandResult(tuple(command), 0, stdout="")
+
+    monkeypatch.setattr(pacman, "host_guard", lambda tool: None)
+    monkeypatch.setattr(pacman, "list_orphans", fake_orphans)
+    monkeypatch.setattr(pacman, "run_privileged", fake_privileged)
+    monkeypatch.setattr(pacman, "run_command", fake_qi)
+
+    result = await pacman.manage_orphans(confirm=True)
+    assert result["dry_run"] is False
+    assert result["count"] == 0
+    assert result["orphans"] == []
+    assert "nothing was removed" in result["message"].lower()
+
+
+def test_is_protected_base_kernels() -> None:
+    assert pacman._is_protected_base("glibc")
+    assert pacman._is_protected_base("linux")
+    assert pacman._is_protected_base("linux-lts")
+    assert pacman._is_protected_base("linux-parch")
+    assert not pacman._is_protected_base("linux-headers")
+    assert not pacman._is_protected_base("topwidget")

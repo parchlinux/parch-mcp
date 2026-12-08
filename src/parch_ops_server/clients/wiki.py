@@ -19,13 +19,15 @@ from urllib.parse import quote, urljoin, urlsplit
 
 import httpx
 
+from ..core.limits import clamp
+from ._cache import TTLCache, shared_cache
 from ._common import (
     DEFAULT_TIMEOUT,
-    USER_AGENT,
     html_to_markdown,
     html_to_text,
     truncate,
 )
+from ._http import shared_client
 
 logger = logging.getLogger(__name__)
 
@@ -59,9 +61,9 @@ query ParchWikiSearch($query: String!) {
 """.strip()
 
 PAGE_QUERY = """
-query ParchWikiPage($path: String!) {
+query ParchWikiPage($path: String!, $locale: String!) {
   pages {
-    singleByPath(path: $path, locale: "en") {
+    singleByPath(path: $path, locale: $locale) {
       id
       title
       path
@@ -139,6 +141,7 @@ class WikiClient:
         arch_api_url: str = ARCH_API,
         timeout: float = DEFAULT_TIMEOUT,
         client: httpx.AsyncClient | None = None,
+        cache: TTLCache | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.rest_api_bases = list(rest_api_bases)
@@ -146,6 +149,7 @@ class WikiClient:
         self.arch_api_url = arch_api_url
         self.timeout = timeout
         self._client = client
+        self.cache = cache if cache is not None else shared_cache
         self._site_ids: dict[str, str] = {}
 
     @asynccontextmanager
@@ -153,19 +157,17 @@ class WikiClient:
         if self._client is not None:
             yield self._client
             return
-        async with httpx.AsyncClient(
-            headers={"User-Agent": USER_AGENT, "Accept": "application/json,text/html;q=0.9,*/*;q=0.8"},
-            timeout=self.timeout,
-            follow_redirects=True,
-        ) as client:
-            yield client
+        # Yield the process-wide pooled client without closing it.
+        yield shared_client()
 
-    async def _graphql(self, client: httpx.AsyncClient, url: str, query: str, variables: dict[str, Any]) -> dict[str, Any]:
+    async def _graphql(
+        self, client: httpx.AsyncClient, url: str, query: str, variables: dict[str, Any]
+    ) -> dict[str, Any]:
         response = await client.post(url, json={"query": query, "variables": variables})
         response.raise_for_status()
         payload = response.json()
         if not isinstance(payload, dict):
-            raise ValueError("GraphQL returned a non-object payload")  # noqa: TRY004
+            raise ValueError("GraphQL returned a non-object payload")
         if payload.get("errors"):
             messages = "; ".join(
                 str(item.get("message", item)) if isinstance(item, dict) else str(item)
@@ -244,7 +246,9 @@ class WikiClient:
         prefix = locale.split("-", 1)[0] or "en"
         return f"{self.base_url}/{prefix}/{path.lstrip('/')}"
 
-    async def _rest_page(self, client: httpx.AsyncClient, path: str) -> dict[str, object] | None:
+    async def _rest_page(
+        self, client: httpx.AsyncClient, path: str, *, locale: str = "en"
+    ) -> dict[str, object] | None:
         """Look up a page through the Wiki.js REST API and return Markdown."""
 
         normalized = path.strip("/")
@@ -289,6 +293,9 @@ class WikiClient:
                 last_error = exc
                 continue
             if isinstance(page, dict) and page.get("id"):
+                if locale != "en" and str(page.get("locale") or "en") != locale:
+                    # A non-English request must not silently serve another locale.
+                    continue
                 return self._format_rest_page(page, path)
 
         if last_error is not None:
@@ -328,10 +335,30 @@ class WikiClient:
     async def search(self, query: str, *, limit: int = 5, include_arch: bool = True) -> dict[str, object]:
         """Search Parch Wiki, falling back to Arch Wiki for upstream topics."""
 
+        limit = clamp(limit, 5, high=20)
+        return await self.cache.get_or_set(
+            (
+                "wiki",
+                "search",
+                tuple(self.rest_api_bases),
+                tuple(self.graphql_urls),
+                self.arch_api_url,
+                query.strip(),
+                limit,
+                bool(include_arch),
+            ),
+            lambda: self._search_uncached(query, limit=limit, include_arch=include_arch),
+        )
+
+    async def _search_uncached(
+        self, query: str, *, limit: int = 5, include_arch: bool = True
+    ) -> dict[str, object]:
+        """Search Parch Wiki, falling back to Arch Wiki for upstream topics."""
+
         query = query.strip()
         if not query:
             return {"ok": False, "error": "empty_query", "message": "A search query is required."}
-        limit = max(1, min(int(limit), 20))
+        limit = clamp(limit, 5, high=20)
         errors: list[str] = []
 
         async with self._http() as client:
@@ -346,6 +373,11 @@ class WikiClient:
                     "query": query,
                     "source": "parch-wiki",
                     "count": len(rest_results),
+                    "summary": (
+                        f"{len(rest_results)} Parch Wiki result(s) for {query!r}."
+                        if rest_results
+                        else f"No Parch Wiki results for {query!r}."
+                    ),
                     "results": rest_results,
                     "errors": errors,
                     "api": "rest",
@@ -364,6 +396,7 @@ class WikiClient:
                         "query": query,
                         "source": "parch-wiki",
                         "count": len(results),
+                        "summary": f"{len(results)} Parch Wiki result(s) for {query!r}.",
                         "results": results,
                         "errors": errors,
                     }
@@ -413,6 +446,11 @@ class WikiClient:
             "source": "arch-wiki" if arch_results else "parch-wiki",
             "fallback": True,
             "count": len(arch_results),
+            "summary": (
+                f"{len(arch_results)} result(s) on the Arch Wiki for {query!r}."
+                if arch_results
+                else f"No wiki results for {query!r}."
+            ),
             "results": arch_results,
             "errors": errors,
             "message": (
@@ -449,7 +487,9 @@ class WikiClient:
             )
         return parsed
 
-    async def _parch_html_search(self, client: httpx.AsyncClient, query: str, *, limit: int) -> list[dict[str, object]]:
+    async def _parch_html_search(
+        self, client: httpx.AsyncClient, query: str, *, limit: int
+    ) -> list[dict[str, object]]:
         response = await client.get(f"{self.base_url}/search", params={"q": query})
         response.raise_for_status()
         from bs4 import BeautifulSoup
@@ -489,7 +529,9 @@ class WikiClient:
                 break
         return results
 
-    async def _arch_search(self, client: httpx.AsyncClient, query: str, *, limit: int) -> list[dict[str, object]]:
+    async def _arch_search(
+        self, client: httpx.AsyncClient, query: str, *, limit: int
+    ) -> list[dict[str, object]]:
         response = await client.get(
             self.arch_api_url,
             params={
@@ -528,7 +570,30 @@ class WikiClient:
             )
         return results
 
-    async def get_page(self, slug: str, *, source: str = "auto") -> dict[str, object]:
+    async def get_page(self, slug: str, *, source: str = "auto", locale: str = "en") -> dict[str, object]:
+        """Fetch a wiki page as Markdown, trying Parch then Arch.
+
+        ``locale`` selects a Wiki.js page locale (for example ``en`` or
+        ``fa``); the Arch Wiki fallback is always English.
+        """
+
+        return await self.cache.get_or_set(
+            (
+                "wiki",
+                "page",
+                tuple(self.rest_api_bases),
+                tuple(self.graphql_urls),
+                self.arch_api_url,
+                normalize_slug(slug),
+                source.lower(),
+                locale.lower(),
+            ),
+            lambda: self._get_page_uncached(slug, source=source, locale=locale),
+        )
+
+    async def _get_page_uncached(
+        self, slug: str, *, source: str = "auto", locale: str = "en"
+    ) -> dict[str, object]:
         """Fetch a wiki page as Markdown, trying Parch then Arch."""
 
         path = normalize_slug(slug)
@@ -538,11 +603,12 @@ class WikiClient:
         if source not in {"auto", "parch", "arch"}:
             return {"ok": False, "error": "invalid_source", "message": "source must be auto, parch, or arch."}
 
+        locale = locale.lower() or "en"
         errors: list[str] = []
         async with self._http() as client:
             if source in {"auto", "parch"}:
                 try:
-                    rest_page = await self._rest_page(client, path)
+                    rest_page = await self._rest_page(client, path, locale=locale)
                     if rest_page is not None:
                         return rest_page
                 except (httpx.HTTPError, ValueError) as exc:
@@ -550,19 +616,22 @@ class WikiClient:
 
                 for url in self.graphql_urls:
                     try:
-                        payload = await self._graphql(client, url, PAGE_QUERY, {"path": path})
+                        payload = await self._graphql(
+                            client, url, PAGE_QUERY, {"path": path, "locale": locale}
+                        )
                         page = _dig(payload, "data", "pages", "singleByPath")
                         if isinstance(page, dict) and page:
                             return self._format_parch_page(page, path)
                     except (httpx.HTTPError, ValueError) as exc:
                         errors.append(f"GraphQL {url}: {exc}")
 
-                try:
-                    page = await self._parch_html_page(client, path)
-                    if page is not None:
-                        return page
-                except (httpx.HTTPError, ValueError) as exc:
-                    errors.append(f"HTML page: {exc}")
+                if locale == "en":
+                    try:
+                        page = await self._parch_html_page(client, path)
+                        if page is not None:
+                            return page
+                    except (httpx.HTTPError, ValueError) as exc:
+                        errors.append(f"HTML page: {exc}")
 
                 if source == "parch":
                     return {

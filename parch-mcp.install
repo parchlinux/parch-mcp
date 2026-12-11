@@ -1,0 +1,18 @@
+post_install() {
+    cat <<'EOF'
+parch-mcp is installed.
+
+Coding agents that use stdio should start: parch-ops-server
+
+For a local HTTP endpoint:
+  systemctl --user enable --now parch-mcp.service
+  http://127.0.0.1:8000/mcp
+
+The service has no authentication and must stay on localhost. Override the port
+with a systemd drop-in if 8000 is already in use.
+EOF
+}
+
+post_upgrade() {
+    post_install
+}

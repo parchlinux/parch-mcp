@@ -47,6 +47,25 @@ only the stdlib/stdio dependencies:
 uv sync
 ```
 
+## Package
+
+`PKGBUILD` builds the wheel from the git checkout and installs the stdio and
+HTTP entry points:
+
+```bash
+makepkg -si
+```
+
+The package ships a systemd user unit for the local HTTP transport:
+
+```bash
+systemctl --user enable --now parch-mcp.service
+```
+
+The unit listens on `http://127.0.0.1:8000/mcp`. It has no authentication and
+must stay on localhost. The `post_install` message repeats this. Host tools
+still need pacman and systemd; the package lists them as optional dependencies.
+
 ## Run over stdio (default)
 
 ```bash

@@ -1,0 +1,35 @@
+[Unit]
+Description=Parch MCP server (local HTTP)
+Documentation=https://github.com/parchlinux/parch-mcp
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/parch-ops-server-http
+Environment=PARCH_OPS_HTTP_HOST=127.0.0.1
+Environment=PARCH_OPS_HTTP_PORT=8000
+Environment=PARCH_OPS_HTTP_TRANSPORT=streamable-http
+Environment=PARCH_OPS_HTTP_PATH=/mcp
+Environment=PARCH_OPS_LOG_LEVEL=INFO
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=5s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+UMask=0077
+SyslogIdentifier=parch-mcp
+
+[Install]
+WantedBy=default.target

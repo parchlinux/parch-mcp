@@ -23,7 +23,7 @@ classifiers = [
     "Topic :: System :: Systems Administration",
 ]
 dependencies = [
-  "mcp>=1.0.0",
+  "mcp>=2.3,<3",
   "httpx>=0.27.0",
   "beautifulsoup4>=4.12.0",
   "markdownify>=0.12.0",
